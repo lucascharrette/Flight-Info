@@ -88,6 +88,11 @@ main { display:flex; flex:1; overflow:hidden; height:0; }
 .btn:disabled { border-color:var(--dim); color:var(--dim); cursor:not-allowed; }
 .btn:disabled::before { display:none; }
 
+/* mode toggle */
+.mode-btn.active { background:var(--cyan); color:var(--bg); }
+.mode-btn.active::before { display:none; }
+.mode-btn.active:hover { color:var(--bg); }
+
 /* log */
 .log-wrap { max-height:82px; overflow-y:auto; }
 .log-wrap::-webkit-scrollbar { width:2px; }
@@ -175,8 +180,23 @@ main { display:flex; flex:1; overflow:hidden; height:0; }
     <div class="sec">
       <div class="sec-label">// Query</div>
       <div class="igrp">
+        <label class="lbl">Search By</label>
+        <div class="row2">
+          <button class="btn mode-btn active" id="modeReg" onclick="setMode('reg')" style="padding:7px;font-size:10px;"><span>REGISTRATION</span></button>
+          <button class="btn mode-btn" id="modeFlight" onclick="setMode('flight')" style="padding:7px;font-size:10px;"><span>FLIGHT NO.</span></button>
+        </div>
+      </div>
+      <div class="igrp" id="regGroup">
         <label class="lbl">Registration</label>
         <input class="field" id="reg" value="N882BL" placeholder="N12345" maxlength="10">
+      </div>
+      <div class="igrp" id="flightGroup" style="display:none;">
+        <label class="lbl">Flight Number</label>
+        <input class="field" id="flight" placeholder="KL1315" maxlength="10">
+      </div>
+      <div class="igrp" id="lookupGroup" style="display:none;">
+        <label class="lbl">Lookup Date</label>
+        <input class="field" id="lookup" type="date" value="2026-04-01">
       </div>
       <div class="igrp">
         <label class="lbl">Date Range</label>
@@ -192,7 +212,7 @@ main { display:flex; flex:1; overflow:hidden; height:0; }
     <div class="sec">
       <div class="sec-label">// Log</div>
       <div class="log-wrap" id="logWrap">
-        <div class="log-row info"><span class="log-t">--:--:--</span><span class="log-m">Ready — enter registration and press track.</span></div>
+        <div class="log-row info"><span class="log-t">--:--:--</span><span class="log-m">Ready — choose a search mode and press track.</span></div>
       </div>
     </div>
     <div class="sec" style="border-bottom:none; padding-bottom:6px;">
@@ -223,7 +243,7 @@ main { display:flex; flex:1; overflow:hidden; height:0; }
         </defs>
         <circle cx="85" cy="85" r="3" fill="#00d4ff"/>
       </svg>
-      <div class="map-hint">ENTER REGISTRATION + DATE RANGE<br>THEN PRESS TRACK</div>
+      <div class="map-hint">ENTER QUERY + DATE RANGE<br>THEN PRESS TRACK</div>
     </div>
     <div id="map"></div>
     <div class="overlay" id="overlay" style="display:none">
@@ -250,6 +270,7 @@ const GEO_CACHE = {};
 let flights = [];
 let leafletMap = null;
 let mapLayers = [];
+let searchMode = 'reg';
 
 // ── Utilities ──────────────────────────────────────────────────────────────
 function ts() { return new Date().toTimeString().slice(0,8); }
@@ -278,13 +299,32 @@ function setBusy(busy) {
   document.getElementById('trackBtn').disabled = busy;
 }
 
+// ── Mode toggle ────────────────────────────────────────────────────────────
+function setMode(mode) {
+  searchMode = mode;
+  document.getElementById('modeReg').classList.toggle('active', mode==='reg');
+  document.getElementById('modeFlight').classList.toggle('active', mode==='flight');
+  document.getElementById('regGroup').style.display    = mode==='reg'    ? 'block' : 'none';
+  document.getElementById('flightGroup').style.display = mode==='flight' ? 'block' : 'none';
+  document.getElementById('lookupGroup').style.display = mode==='flight' ? 'block' : 'none';
+}
+
 // ── API ────────────────────────────────────────────────────────────────────
 const HEADERS = {'ngrok-skip-browser-warning':'1'};
+
+async function apiReg(flight, dateStr) {
+  let r;
+  try { r = await fetch(`${API}/api/reg/${encodeURIComponent(flight)}/${dateStr}`, {headers:HEADERS}); }
+  catch(e) { throw new Error('Cannot reach server — is the server running?'); }
+  const d = await r.json();
+  if (!r.ok) throw new Error(d.error || 'registration lookup failed');
+  return d.reg;
+}
 
 async function apiHex(reg) {
   let r;
   try { r = await fetch(`${API}/api/hex/${encodeURIComponent(reg)}`, {headers:HEADERS}); }
-  catch(e) { throw new Error('Cannot reach server — is plane-finder.py running?'); }
+  catch(e) { throw new Error('Cannot reach server — is the server running?'); }
   const d = await r.json();
   if (!r.ok) throw new Error(d.error || 'hex lookup failed');
   return d.hex;
@@ -336,7 +376,6 @@ function splitLegs(points) {
 // ── Init Leaflet map ───────────────────────────────────────────────────────
 function initMap(cLat, cLon) {
   if (leafletMap) {
-    // Clear existing layers
     mapLayers.forEach(l => leafletMap.removeLayer(l));
     mapLayers = [];
     leafletMap.setView([cLat, cLon], 6);
@@ -352,12 +391,27 @@ function initMap(cLat, cLon) {
 
 // ── Main track ─────────────────────────────────────────────────────────────
 async function track() {
-  const reg   = document.getElementById('reg').value.trim().toUpperCase();
   const start = document.getElementById('start').value;
   const end   = document.getElementById('end').value;
-  if (!reg||!start||!end) { log('Registration and date range required.','warn'); return; }
+  if (!start||!end) { log('Date range required.','warn'); return; }
 
   setBusy(true); setStatus('loading'); flights = [];
+
+  // Resolve registration
+  let reg;
+  if (searchMode === 'flight') {
+    const flight = document.getElementById('flight').value.trim().toUpperCase();
+    const lookup = document.getElementById('lookup').value;
+    if (!flight || !lookup) { log('Flight number and lookup date required.','warn'); setStatus('err'); setBusy(false); return; }
+    log(`Resolving ${flight} on ${lookup}...`);
+    try { reg = await apiReg(flight, lookup.replace(/-/g,'/')); }
+    catch(e) { log(e.message,'err'); setStatus('err'); setBusy(false); return; }
+    log(`Registration: ${reg}`,'ok');
+    document.getElementById('reg').value = reg;
+  } else {
+    reg = document.getElementById('reg').value.trim().toUpperCase();
+    if (!reg) { log('Registration required.','warn'); setStatus('err'); setBusy(false); return; }
+  }
 
   log(`Resolving hex for ${reg}...`);
   let hex;
@@ -382,7 +436,6 @@ async function track() {
 
   log('Building map...');
 
-  // Collect all coords for centering
   const allLatLons = [];
   const legData = [];
 
@@ -401,7 +454,7 @@ async function track() {
       const arr = await apiGeocode(leg[leg.length-1][1], leg[leg.length-1][2], leg[leg.length-1][3]);
 
       const latLons = [];
-      const hoverPoints = []; // every 20th point for popups
+      const hoverPoints = [];
 
       for (let i=0; i<leg.length; i++) {
         const row = leg[i];
@@ -421,22 +474,18 @@ async function track() {
     log('No valid legs found (min 50 points).','warn'); setStatus('err'); setBusy(false); return;
   }
 
-  // Center map
   const cLat = allLatLons.reduce((a,b)=>a+b[0],0)/allLatLons.length;
   const cLon = allLatLons.reduce((a,b)=>a+b[1],0)/allLatLons.length;
 
   document.getElementById('mapEmpty').style.display = 'none';
   initMap(cLat, cLon);
 
-  // Draw each leg
   for (const leg of legData) {
-    // Draw polyline
     const line = L.polyline(leg.latLons, {
       color: leg.color, weight: 3, opacity: 0.85, smoothFactor: 1
     }).addTo(leafletMap);
     mapLayers.push(line);
 
-    // Add hover markers every 20 points
     for (const p of leg.hoverPoints) {
       const marker = L.circleMarker([p.lat, p.lon], {
         radius: 4, color: '#fff', fillColor: leg.color,
@@ -453,7 +502,6 @@ async function track() {
       mapLayers.push(marker);
     }
 
-    // Departure / arrival markers
     const startPt = leg.latLons[0];
     const endPt   = leg.latLons[leg.latLons.length-1];
 
@@ -465,7 +513,6 @@ async function track() {
     mapLayers.push(dm, am);
   }
 
-  // Draw dashed connectors over coverage gaps
   for (const leg of legData) {
     for (const [p1, p2] of (leg.gaps || [])) {
       const dashLine = L.polyline([[p1[1],p1[2]],[p2[1],p2[2]]], {
@@ -476,15 +523,12 @@ async function track() {
     }
   }
 
-  // Fit map to all points
   leafletMap.invalidateSize();
   leafletMap.fitBounds(allLatLons, {padding:[30,30]});
 
-  // Update sidebar
   flights = legData;
   renderCards();
 
-  // Update overlay
   document.getElementById('overlay').style.display = 'flex';
   document.getElementById('ovReg').textContent   = reg;
   document.getElementById('ovLegs').textContent  = legData.length;
@@ -514,7 +558,6 @@ function renderCards() {
 
 function activateCard(i) {
   document.querySelectorAll('.card').forEach((c,j)=>c.classList.toggle('active',i===j));
-  // Zoom to that leg
   if (flights[i]) {
     const bounds = L.latLngBounds(flights[i].latLons);
     leafletMap.fitBounds(bounds, {padding:[40,40]});
